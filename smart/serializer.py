@@ -20,7 +20,7 @@ class BannerSerializer(serializers.ModelSerializer):
     `create_time` 显式指定 format：`USE_TZ=True` 之后默认会输出
     `2026-04-10T14:32:49.786000+08:00` 这种带时区的 ISO 串，
     前端如果要自己解析会很别扭。统一成 `YYYY-MM-DD`，
-    与 NoticeSerializer 保持一致。
+    与 NoticeListSerializer 保持一致。
     """
 
     class Meta:
@@ -31,16 +31,84 @@ class BannerSerializer(serializers.ModelSerializer):
         }
 
 
-class NoticeSerializer(serializers.ModelSerializer):
-    """公告序列化类"""
+class NoticeListSerializer(serializers.ModelSerializer):
+    """公告列表项
+
+    **刻意不带 ``content``。** 一屏十几条公告，每条正文几百字，
+    响应体轻易上百 KB，而列表里一个字都不显示 —— 只显示摘要和标题。
+    点进详情才拿全文。
+
+    ``img`` 输出绝对地址（``build_absolute_uri``）：小程序里 ``<image>``
+    拿到相对路径会当成项目内文件去找，图片必然裂。
+    """
+
+    img = serializers.SerializerMethodField()
+    summary_text = serializers.SerializerMethodField()
+    date_label = serializers.SerializerMethodField()
 
     class Meta:
         model = Notice
-        fields = ['id', 'title', 'img', 'create_time', 'content']
-        # create_time 只想要年月日，不要时分秒
-        extra_kwargs = {
-            'create_time': {'format': '%Y-%m-%d'}
-        }
+        fields = ['id', 'title', 'summary_text', 'img',
+                  'date_label', 'status', 'publish_time']
+        read_only_fields = fields
+
+    def get_img(self, obj):
+        if not obj.img:
+            # 空串而不是 None：前端 WXML 里判真假，
+            # 返回 None 时 `notice.img === ''` 这类判断会失效
+            return ''
+        try:
+            return self.context['request'].build_absolute_uri(obj.img.url)
+        except (KeyError, ValueError):
+            return ''
+
+    def get_summary_text(self, obj):
+        """摘要留空则从正文自动截取前 60 字
+
+        **不存进库**是刻意的：存了之后运营改了正文、摘要还是旧的；
+        改回原意时摘要也不会跟着回来。每次根据 content 现算，
+        只有一个真相。
+
+        截取时把换行压成空格 —— 正文里第一个换行往往在很靠前的位置
+        （比如「通知：\\n各位家长…」），保留换行会让列表卡片出现半行空白。
+        """
+        if obj.summary:
+            return obj.summary
+        text = re.sub(r'\s+', ' ', (obj.content or '')).strip()
+        if len(text) <= 60:
+            return text
+        return text[:60] + '…'
+
+    def get_date_label(self, obj):
+        """「12月03日」/ 跨年时带年份「2025年12月03日」
+
+        和 LearningPost 的 ``10月18日`` 同一套口径。但公告比动态活得久 ——
+        早期公告可能放一年以上，只给月日会让人误以为是今年的。
+        这里按当前年份判断，跨年补上年份。
+        """
+        if not obj.publish_time:
+            return ''
+        # USE_TZ=True，库里是 UTC aware datetime，必须先转本地时区再取月日。
+        # 直接取 .month/.day 在北京时间凌晨 0~8 点会退到前一天。
+        local = timezone.localtime(obj.publish_time)
+        if local.year != timezone.localtime().year:
+            return f'{local.year}年{local.month:02d}月{local.day:02d}日'
+        return f'{local.month:02d}月{local.day:02d}日'
+
+
+class NoticeDetailSerializer(NoticeListSerializer):
+    """公告详情
+
+    继承列表序列化器而不是重写：两个接口的标题、摘要、日期格式必须一致，
+    否则从列表点进详情时会出现「日期少了个零」这类细微不一致 ——
+    用户说不清哪里怪，但会觉得页面在跳。
+    """
+
+    class Meta(NoticeListSerializer.Meta):
+        fields = NoticeListSerializer.Meta.fields + ['content', 'status_label']
+        read_only_fields = fields
+
+    status_label = serializers.CharField(source='get_status_display', read_only=True)
 
 
 class LearningPostSerializer(serializers.ModelSerializer):

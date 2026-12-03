@@ -28,8 +28,73 @@ class BannerAdmin(admin.ModelAdmin):
 
 @admin.register(Notice)
 class NoticeAdmin(admin.ModelAdmin):
-    list_display = ('id', 'title', 'create_time')
-    search_fields = ('title', 'content')
+    """公告后台
+
+    **最常见的操作是「发布 / 下线」**，所以 ``status`` 放进 ``list_editable``，
+    在列表页直接改，不用点进去。``list_display_links`` 只留标题 —— 
+    ``list_editable`` 的字段不能同时是链接，否则点击会变成改值而不是进编辑页。
+    """
+
+    list_display = ('id', 'title', 'status', 'publish_time', 'thumb',
+                    'is_delete', 'update_time')
+    list_display_links = ('id', 'title')
+    list_editable = ('status', 'is_delete')
+    list_filter = ('status', 'is_delete')
+    search_fields = ('title', 'summary', 'content')
+    date_hierarchy = 'publish_time'
+    readonly_fields = ('create_time', 'update_time', 'preview')
+    ordering = ('-publish_time', '-id')
+    fieldsets = (
+        ('内容', {
+            'fields': ('title', 'summary', 'content'),
+            'description': '摘要留空会自动取正文前 60 字。'
+                           '正文里的空行会被前端分成段落，'
+                           '段落内的单个换行会变成一个空格 —— '
+                           '所以想分段就空一行，不要只按一次回车。'
+        }),
+        ('配图', {
+            'fields': ('img', 'preview'),
+            'description': '可不传。这是公开宣传内容，'
+                           '不要放孩子的单人照或含姓名、联系方式的内容。'
+                           '建议 16:9（如 750x420）。'
+        }),
+        ('发布设置', {
+            'fields': ('status', 'publish_time', 'is_delete'),
+            'description': '**发布时间填未来时间等于预约发布**，'
+                           '到点前不会出现在列表和首页，不需要任何定时任务。'
+                           '草稿连详情都打不开（404）；'
+                           '已下线不进列表，但转发出去的旧链接仍能打开。'
+        }),
+        ('时间记录', {
+            'fields': ('create_time', 'update_time'),
+            'classes': ('collapse',),
+            'description': '录入时间与最后修改时间，由系统自动维护，不可编辑。'
+        }),
+    )
+
+    def get_queryset(self, request):
+        # 和 LearningPost 同一套口径：默认隐藏软删除记录，
+        # 要用列表页右侧筛选器切到「已删除」才看得到。
+        qs = super().get_queryset(request)
+        if request.GET.get('is_delete__exact') in ('0', '1'):
+            return qs
+        return qs.filter(is_delete=False)
+
+    @admin.display(description='配图')
+    def thumb(self, obj):
+        if not obj.img:
+            return '（无图）'
+        return format_html(
+            '<img src="{}" style="height:44px;width:78px;object-fit:cover;'
+            'border-radius:4px;" />', obj.img.url)
+
+    @admin.display(description='效果预览')
+    def preview(self, obj):
+        if not obj or not obj.img:
+            return '保存后这里会显示配图预览'
+        return format_html(
+            '<img src="{}" style="max-width:420px;width:100%;border-radius:8px;" />',
+            obj.img.url)
 
 
 @admin.register(LearningPost)

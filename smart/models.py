@@ -1,5 +1,6 @@
 from django.core.validators import RegexValidator
 from django.db import models
+from django.utils import timezone
 
 # ============================================================
 # 未蓝科技 · 智慧教育 —— 数据模型
@@ -36,19 +37,62 @@ class Banner(models.Model):
 
 
 class Notice(models.Model):
-    """公告 / 通知"""
+    """公告 / 通知
+
+    小程序「公告」列表与详情的唯一数据源，首页也内嵌最新一条。
+
+    **三个时间字段各司其职，别再合并：**
+
+    - ``publish_time`` 发布时间，**可编辑、可填未来时间**。列表按它倒序，
+      且只列 ``<= now()`` 的 —— 填未来时间就等于预约发布，不需要定时任务。
+    - ``create_time`` 录入时间，``auto_now_add``，写完永不改变。
+    - ``update_time`` 最后修改时间，``auto_now``，给运营看「这条什么时候动过」。
+
+    **2026-12-03 修了一个真 bug**：``create_time`` 原来是 ``auto_now=True``，
+    意味着运营改个错字，去年那条公告就跳到列表最前面，看起来像刚发的。
+    而且 ``auto_now`` 会把字段设成 ``editable=False``，后台根本改不了时间。
+    ``Banner.create_time`` 也有同样的问题，但 Banner 不展示时间、影响小，
+    这次不动它（改它会牵动排序，见 Meta.ordering）。
+    """
+
+    STATUS_CHOICES = (
+        ('draft', '草稿'),
+        ('online', '已发布'),
+        ('offline', '已下线'),
+    )
 
     title = models.CharField(max_length=64, verbose_name='公告标题')
+    # 摘要留空时由序列化器从 content 自动截取前 60 字。
+    # 不做成「保存时写进库」：那样运营改了正文、摘要还是旧的，
+    # 而且改回原意时摘要也不会跟着回来。
+    summary = models.CharField(
+        verbose_name='摘要', max_length=60, blank=True, default='',
+        help_text='留空则自动取正文前 60 字')
     content = models.TextField(verbose_name='内容')
     img = models.ImageField(
-        upload_to='notice', verbose_name='公告图片',
+        upload_to='notice', verbose_name='配图',
         null=True, blank=True,
-        help_text='可不传；不传时前端不显示配图')
-    create_time = models.DateTimeField(auto_now=True, verbose_name='创建时间')
+        help_text='可不传；不传时列表与详情都不显示配图')
+    status = models.CharField(
+        verbose_name='状态', max_length=16,
+        choices=STATUS_CHOICES, default='online',
+        help_text='草稿不对外；已下线不进列表，但旧链接仍能打开')
+    publish_time = models.DateTimeField(
+        verbose_name='发布时间', default=timezone.now, db_index=True,
+        help_text='填未来时间等于预约发布，到点前不会出现在列表与首页')
+    is_delete = models.BooleanField(default=False, verbose_name='是否删除')
+    create_time = models.DateTimeField(auto_now_add=True, verbose_name='录入时间')
+    update_time = models.DateTimeField(auto_now=True, verbose_name='最后修改')
 
     class Meta:
-        verbose_name_plural = '公告表'
-        ordering = ['-create_time']
+        verbose_name_plural = '公告'
+        # 排序键必须和列表过滤口径一致：列表按 publish_time 倒序，
+        # 同秒发布的用 id 打破平手（不加的话两次请求顺序可能不同，
+        # 家长下拉刷新会看到两条公告互换位置）
+        ordering = ['-publish_time', '-id']
+        indexes = [
+            models.Index(fields=['is_delete', 'status', '-publish_time']),
+        ]
 
     def __str__(self):
         return self.title

@@ -5,6 +5,7 @@ from datetime import datetime
 
 import requests
 from django.db.models import Q, Sum
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.mixins import ListModelMixin, RetrieveModelMixin
@@ -36,7 +37,8 @@ from .serializer import (
     LearningPostSerializer,
     LessonRecordSerializer,
     LoginSerializer,
-    NoticeSerializer,
+    NoticeDetailSerializer,
+    NoticeListSerializer,
     ScheduleItemSerializer,
     SendSmsSerializer,
     UpdateProfileSerializer,
@@ -67,6 +69,23 @@ def fail(msg: str, code: int = 400) -> Response:
 # ============================================================
 
 
+def notice_queryset():
+    """对外的公告查询集 —— 列表与首页都走这里
+
+    三个条件缺一不可：
+
+    1. ``is_delete=False`` —— 软删除的不出。
+    2. ``status='online'`` —— 草稿和已下线都不进列表。
+    3. ``publish_time__lte=now`` —— **未来时间等于预约发布**，
+       到点前不该出现。这一条让运营填个未来时间就能定时发，
+       不需要任何定时任务去「到点改状态」。
+    """
+    return (Notice.objects
+            .filter(is_delete=False, status='online',
+                    publish_time__lte=timezone.now())
+            .order_by('-publish_time', '-id'))
+
+
 class BannerView(GenericViewSet, ListModelMixin):
     """首页轮播图（附带最新一条公告）"""
 
@@ -75,21 +94,81 @@ class BannerView(GenericViewSet, ListModelMixin):
 
     def list(self, request, *args, **kwargs):
         res = super().list(request, *args, **kwargs)
-        # 首页展示"最新公告"，必须倒序；此前为升序，永远返回最早一条
-        notice = Notice.objects.all().order_by('-create_time').first()
+        # 首页展示「最新公告」，必须倒序；此前为升序，永远返回最早一条。
+        #
+        # **过滤口径必须和 NoticeView 的列表完全一致**，否则会出现
+        # 「列表页里看不到，但首页顶上挂着」这种自相矛盾的情况 ——
+        # 运营把一条公告设成草稿或下线，首页照样显示，他还以为自己没保存成功。
+        notice = notice_queryset().first()
         # 无公告时必须返回 null，不能把 None 喂给 serializer
         # （那样会得到 {"title":"","img":null,"content":""} 的空壳对象，
         #   下游用 typeof/!==null 判断会误认为"有公告"）
-        notice_data = NoticeSerializer(instance=notice).data if notice else None
+        notice_data = (NoticeListSerializer(notice, context={'request': request}).data
+                       if notice else None)
         return Response({'code': 100, 'msg': '成功', 'banner': res.data, 'notice': notice_data})
 
 
-class NoticeView(GenericViewSet, ListModelMixin):
-    """公告列表"""
+class NoticeView(GenericViewSet, ListModelMixin, RetrieveModelMixin):
+    """公告列表 + 详情
 
-    # 公告列表倒序：最新在前（原为升序，家长看到的是最旧的通知）
-    queryset = Notice.objects.all().order_by('-create_time')
-    serializer_class = NoticeSerializer
+    **匿名可读**，与 ``/smart/courses/``、``/smart/learning/`` 同口径 ——
+    公告是公开宣传内容，没有登录的家长和来访咨询者都应该能看。
+
+    **列表与详情的过滤口径故意不同**（和 Course 完全一致）：
+
+    - 列表只出 ``online`` 且已到发布时间。
+    - 详情放行 ``online`` + ``offline``，``draft`` 与「未到发布时间」一律 404。
+
+    为什么详情放行 ``offline``：家长可能把公告转发到家长群，机构下线后
+    那条链接还在。如果详情也 404，家长点进去看到「公告不存在」，
+    第一反应是「链接坏了」而不是「这条已经过期了」。
+
+    为什么 ``draft`` 是 404 而不是 403：草稿意味着运营正在写，
+    可能只有半句话。这时候连「这里有份草稿」这个事实都不该暴露。
+
+    为什么「未到发布时间」也 404：预约发布如果不拦详情，就只做到了
+    「不在列表里出现」，内容照样能被猜到 id 的人看到 ——
+    运营设了明天发，今天就有人看过了。想提前看内容，后台编辑页里就能看。
+    """
+
+    queryset = Notice.objects.all()
+    serializer_class = NoticeListSerializer
+    pagination_class = None
+
+    def get_queryset(self):
+        if self.action == 'retrieve':
+            # 详情放行 offline，但仍排除软删除、草稿，**以及还没到发布时间的**。
+            #
+            # 未来时间那条也要排除：不然「预约发布」就只做到了「不在列表里出现」，
+            # 内容本身照样能被猜到 id 的人打开 —— 运营设了明天发，今天就有人看过了，
+            # 这违背他对「预约」的理解。想提前看内容，后台编辑页里就能看。
+            return (Notice.objects
+                    .filter(is_delete=False, publish_time__lte=timezone.now())
+                    .exclude(status='draft'))
+        return notice_queryset()
+
+    def get_serializer_class(self):
+        if self.action == 'retrieve':
+            return NoticeDetailSerializer
+        return NoticeListSerializer
+
+    def list(self, request, *args, **kwargs):
+        serializer = self.get_serializer(self.get_queryset(), many=True)
+        # 键名用 notices，与 BannerView 的 banner、CourseView 的 courses 同习惯
+        return ok(notices=serializer.data)
+
+    def retrieve(self, request, *args, **kwargs):
+        # 不用 ``self.get_object()``：它在找不到时抛的 Http404 文案是
+        # 「No Notice matches the given query.」—— 英文、且提到了模型名，
+        # 会被 exceptions.custom_exception_handler 原样塞进 msg 返回。
+        #
+        # 「草稿」和「不存在」返回同一句话：草稿不该让任何人知道它存在。
+        instance = self.get_queryset().filter(pk=kwargs.get('pk')).first()
+        if instance is None:
+            return Response({'code': 404, 'msg': '公告不存在或已下线'},
+                            status=status.HTTP_404_NOT_FOUND)
+        serializer = self.get_serializer(instance)
+        return ok(notice=serializer.data)
 
 
 class LearningPostView(GenericViewSet, ListModelMixin):
