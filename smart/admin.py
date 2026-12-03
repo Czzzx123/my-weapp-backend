@@ -10,7 +10,7 @@ from . import checkin as checkin_service
 from .models import (
     Banner, LearningPost, Notice,
     Parent, Student, ParentStudent,
-    Course, CourseClass, ClassSession,
+    Course, CourseClass, CourseChapter, ClassSession,
     Enrollment, HourLog, NotifyLog, LeaveRequest,
 )
 
@@ -160,11 +160,61 @@ class ParentStudentAdmin(admin.ModelAdmin):
 # B 组 · 教学体系
 # ============================================================
 
+class CourseChapterInline(admin.TabularInline):
+    """课程大纲：每节一行，增删改都只动一行
+
+    不用 JSON 字段的理由见 ``models.CourseChapter``。
+    这里额外做两件事：
+    - ``ordering`` 固定按序号，编辑页里拖行不会打乱显示顺序；
+    - ``verbose_name_plural`` 说清「序号小的在前」，否则运营会把 1 填到第 3 行。
+    """
+
+    model = CourseChapter
+    extra = 1
+    fields = ('order', 'title', 'content')
+    ordering = ('order', 'id')
+    verbose_name_plural = '课程大纲（序号小的在前，留空则按填写顺序）'
+
+
 @admin.register(Course)
 class CourseAdmin(admin.ModelAdmin):
-    list_display = ('id', 'name', 'category', 'class_count', 'create_time')
-    list_filter = ('category',)
-    search_fields = ('name',)
+    """课程：教务身份 + 宣传身份共用一条记录
+
+    ``status`` 放在 ``list_editable`` 里，因为最常见的操作是「写完文案 → 上架」，
+    逐条点进编辑页太慢。注意 ``list_editable`` 的字段不能同时出现在
+    ``list_display_links`` 里，所以 id / name 承担链接。
+    """
+
+    list_display = ('id', 'name', 'category', 'status', 'lessons',
+                    'price', 'class_count', 'create_time')
+    list_editable = ('status',)
+    list_filter = ('status', 'category')
+    list_display_links = ('id', 'name')
+    search_fields = ('name', 'summary')
+    inlines = [CourseChapterInline]
+    list_select_related = ()
+    fieldsets = (
+        ('教务信息', {
+            'fields': ('name', 'category'),
+            'description': '课程名是班级、课表、课时的锚点，改名前先确认没有家长在等这条记录',
+        }),
+        ('上架状态', {
+            'fields': ('status',),
+            'description': '草稿不对外；已下架不进列表，但旧链接仍能打开',
+        }),
+        ('展示信息', {
+            'fields': ('cover', 'summary'),
+        }),
+        ('课程详情', {
+            'fields': ('intro', 'age_min', 'age_max',
+                       'lessons', 'duration_min', 'price'),
+            'description': '价格留空即不显示；适龄、课时、时长同理，留空前端整块不渲染',
+        }),
+        ('其他', {
+            'fields': ('remark',),
+            'classes': ('collapse',),
+        }),
+    )
 
     def get_queryset(self, request):
         qs = super().get_queryset(request)
@@ -173,6 +223,7 @@ class CourseAdmin(admin.ModelAdmin):
     @admin.display(description='班级数', ordering='_class_count')
     def class_count(self, obj):
         return obj._class_count
+
 
 
 class ClassSessionInline(admin.TabularInline):

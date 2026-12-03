@@ -263,21 +263,130 @@ class ParentStudent(models.Model):
 
 
 class Course(models.Model):
-    """课程目录：无人机基础 / 固定翼基础 / C++ 信奥 / 创客 …"""
+    """课程目录：无人机基础 / 固定翼基础 / C++ 信奥 / 创客 …
 
+    这个模型有两副面孔，别混：
+
+    1. **教务身份**：``CourseClass`` 挂在它下面，`Enrollment` / `HourLog` /
+       课表 / 签到 / 请假全部通过班级链到它。这部分是事实数据，改错会出账务问题。
+    2. **宣传身份**：2026-12-01 加了 ``cover`` / ``summary`` / ``intro`` /
+       适龄 / 课时数 / 时长 / ``price``，给小程序「课程」页展示用。
+
+    两者共用一张表是刻意的：招生文案本来就是对这门课的描述，
+    另起一张 ``CourseDisplay`` 只会让后台出现两个「Python编程」，
+    运营改了一个另一个还是旧的，家长看到的和小程序里的不一致。
+
+    **展示字段一律可空**。存量课程（Python编程 / Scratch创意）在加字段那一刻
+    没有任何文案，若给 ``summary`` 设 ``blank=False``，迁移就会要求当场填值，
+    等于逼迫运营在无法预览效果的情况下先瞎写一句。空着就空着，
+    前端对空值逐字段降级（见 ``pages/courses/``）。
+    """
+
+    STATUS_CHOICES = (
+        ('draft', '草稿'),
+        ('online', '已上架'),
+        ('offline', '已下架'),
+    )
+
+    # ---- 教务身份（原有字段，不动）----
     name = models.CharField(verbose_name='课程名', max_length=64, unique=True)
     category = models.CharField(
         verbose_name='类别', max_length=32, blank=True, default='',
         help_text='科技 / 体育 / 学科')
     remark = models.TextField(verbose_name='备注', blank=True, default='')
+
+    # ---- 宣传身份（2026-12-01 加）----
+    #
+    # status 为什么是三个值而不是「上架/下架」两个：
+    #   draft   还没写完，列表和详情都不该出现 —— 运营保存到一半刷新页面
+    #           就看到自己那半截文案挂在线上，是最典型的翻车方式。
+    #   offline 曾经上架过。家长可能收藏过、转发过、从聊天记录里点进来，
+    #           详情页必须还能打开，只是要标一句「已下架」。
+    # 如果只有两个值，「下架」既表示「别列出来」又表示「别让任何人打开」，
+    # 转发出去的链接就全变成 404，而家长并不知道自己做错了什么。
+    status = models.CharField(
+        verbose_name='上架状态', max_length=16,
+        choices=STATUS_CHOICES, default='draft',
+        help_text='草稿不对外；已下架仍可被旧链接打开，但不进列表')
+    cover = models.ImageField(
+        upload_to='course', verbose_name='封面图',
+        blank=True, null=True,
+        help_text='建议 16:9（如 1120x630）。留空则前端用品牌渐变 + 课程名兜底')
+    summary = models.CharField(
+        verbose_name='一句话简介', max_length=64, blank=True, default='',
+        help_text='列表卡片上那一行，控制在 30 字内，超出会被截断')
+    intro = models.TextField(
+        verbose_name='课程介绍', blank=True, default='',
+        help_text='详情页正文。空行会保留为分段，写清楚「学什么、怎么上、有什么收获」')
+    age_min = models.SmallIntegerField(
+        verbose_name='适龄下限', blank=True, null=True,
+        help_text='如 6。与 age_max 都不填则不显示适龄')
+    age_max = models.SmallIntegerField(
+        verbose_name='适龄上限', blank=True, null=True,
+        help_text='如 9。只填下限时显示「6岁以上」')
+    lessons = models.SmallIntegerField(
+        verbose_name='总课时数', blank=True, null=True,
+        help_text='一期包含多少课时，如 16。留空不显示')
+    duration_min = models.SmallIntegerField(
+        verbose_name='单次时长(分钟)', blank=True, null=True,
+        help_text='如 120。留空不显示')
+    price = models.DecimalField(
+        verbose_name='价格(元)', max_digits=10, decimal_places=2,
+        blank=True, null=True,
+        help_text='**留空即不显示**。按产品口径默认不公开价格，'
+                  '需要展示时再填')
+
     create_time = models.DateTimeField(verbose_name='创建时间', auto_now_add=True)
 
     class Meta:
         verbose_name_plural = '课程'
         ordering = ['id']
+        indexes = [
+            # 小程序课程列表固定按 status 过滤 + 按 id 排序
+            models.Index(fields=['status', 'id']),
+        ]
 
     def __str__(self):
         return self.name
+
+
+class CourseChapter(models.Model):
+    """课程大纲的一节
+
+    **为什么是一张表，而不是 Course 上的一个 JSONField 或一大段文本：**
+
+    后台是运营在用的。JSON 少一个引号、多一个逗号，整段大纲就存不进去，
+    而错误提示只会说「请输入合法的 JSON」；想改第 3 节，得把 1、2 节
+    连同括号一起重抄一遍，抄漏一行的风险比不改还高。
+
+    塞进一个大 TextField 也不行：详情页要做「第 1 章 / 第 2 章」的分节样式，
+    前端就得靠正则去切分，运营写成 `一、` / `1.` / `第一节` 三种都出现时
+    规则立刻崩掉。分表后每条一行，顺序由 ``order`` 显式控制，
+    后台是 TabularInline，增删改都只动一行。
+    """
+
+    course = models.ForeignKey(
+        Course, verbose_name='课程', on_delete=models.CASCADE,
+        related_name='chapters')
+    order = models.SmallIntegerField(
+        verbose_name='序号', default=0,
+        help_text='小的在前。留 0 会排在最后，建议从 1 开始填')
+    title = models.CharField(
+        verbose_name='章节名', max_length=64,
+        help_text='如「第 1 课 · 认识积木与舞台」')
+    content = models.TextField(
+        verbose_name='章节内容', blank=True, default='',
+        help_text='这一节讲什么，可以留空只显示标题')
+
+    class Meta:
+        verbose_name_plural = '课程大纲'
+        ordering = ['order', 'id']
+        indexes = [
+            models.Index(fields=['course', 'order']),
+        ]
+
+    def __str__(self):
+        return f'{self.course.name} - {self.title}'
 
 
 class CourseClass(models.Model):

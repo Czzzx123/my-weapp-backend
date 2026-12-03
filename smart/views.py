@@ -5,8 +5,9 @@ from datetime import datetime
 
 import requests
 from django.db.models import Q, Sum
+from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.mixins import ListModelMixin
+from rest_framework.mixins import ListModelMixin, RetrieveModelMixin
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
@@ -18,6 +19,7 @@ from . import avatar_service, login_service, sms
 from .models import (
     Banner,
     ClassSession,
+    Course,
     Enrollment,
     HourLog,
     LearningPost,
@@ -28,6 +30,8 @@ from .models import (
 from .serializer import (
     BannerSerializer,
     BindMobileSerializer,
+    CourseDetailSerializer,
+    CourseListSerializer,
     HourItemSerializer,
     LearningPostSerializer,
     LessonRecordSerializer,
@@ -226,6 +230,79 @@ class LearningPostView(GenericViewSet, ListModelMixin):
         except (TypeError, ValueError):
             return self.DEFAULT_PAGE_SIZE
         return max(1, min(size, self.MAX_PAGE_SIZE))
+
+
+# ============================================================
+# 课程展示（匿名可读）
+# ============================================================
+
+
+class CourseView(GenericViewSet, ListModelMixin, RetrieveModelMixin):
+    """小程序「课程」页：列表 + 详情
+
+    **匿名可读，与 ``/smart/learning/`` 口径一致。**
+    这是公开招生内容 —— 家长、来访咨询的人都能看，不需要登录。
+
+    列表和详情的过滤口径**故意不同**，这是本视图最容易写错的地方：
+
+    - 列表只出 ``status='online'``。草稿和已下架都不该出现在货架上。
+    - 详情放行 ``online`` + ``offline``，但 ``draft`` 一律 404。
+
+    为什么详情要放行 ``offline``：家长可能把课程页转发到群里、收藏过，
+    机构下架后那些链接还在。如果详情也一并 404，家长点进去看到
+    「课程不存在」，第一反应是「链接坏了/我被骗了」，而不是「这门课不开了」。
+    正确做法是让他看到内容，并在顶部标一句「该课程已下架」——
+    前端读 ``status`` 自己决定要不要显示这条提示。
+
+    为什么 ``draft`` 要 404 而不是也放行：草稿意味着运营正在写，
+    可能文案只写了半句。这时的内容不该被任何人看到，
+    连「我有个草稿」这个事实都不该暴露（所以是 404 不是 403）。
+
+    **不用 DRF 的 pagination。** 课程是有限的（十几门量级），
+    一页给完比让前端翻页更简单；真多到需要分页时再加
+    ``page_size`` 参数也不会破坏现有契约。
+    """
+
+    queryset = Course.objects.all()
+    serializer_class = CourseListSerializer
+    pagination_class = None
+
+    def get_queryset(self):
+        # 详情要预取大纲，否则详情页会为 chapters 多发一次查询
+        # （只有一条记录，影响很小，但预取是零成本的）
+        if self.action == 'retrieve':
+            return (Course.objects
+                    .exclude(status='draft')
+                    .prefetch_related('chapters'))
+        return Course.objects.filter(status='online').order_by('id')
+
+    def get_serializer_class(self):
+        if self.action == 'retrieve':
+            return CourseDetailSerializer
+        return CourseListSerializer
+
+    def list(self, request, *args, **kwargs):
+        serializer = self.get_serializer(self.get_queryset(), many=True)
+        # 键名用 courses，与 BannerView 的 banner、LearningPostView 的 daily
+        # 保持同一种「内容名 = 复数键」的习惯
+        return ok(courses=serializer.data)
+
+    def retrieve(self, request, *args, **kwargs):
+        # 不用 ``self.get_object()``：它在找不到时抛的 Http404 文案是
+        # 「No Course matches the given query.」—— 英文、且提到了模型名。
+        # 这句话会被 exceptions.custom_exception_handler 原样塞进 msg 返回，
+        # 家长在详情页看到的就是这句。自己接管，换成能显示的中文。
+        #
+        # 为什么把「草稿」和「不存在」说成同一句：草稿课程不该让任何人
+        # 知道它存在。分开说（「该课程还在编辑中」）等于告诉外人
+        # 「这里有个草稿，改天再来」。
+        instance = self.get_queryset().filter(pk=kwargs.get('pk')).first()
+        if instance is None:
+            return Response(
+                {'code': 404, 'msg': '课程不存在或已下架'},
+                status=status.HTTP_404_NOT_FOUND)
+        serializer = self.get_serializer(instance)
+        return ok(course=serializer.data)
 
 
 # ============================================================

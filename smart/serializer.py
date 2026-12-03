@@ -4,7 +4,7 @@ from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import serializers
 
-from .models import Banner, LearningPost, Notice
+from .models import Banner, Course, CourseChapter, LearningPost, Notice
 
 # 中国大陆手机号：1 开头，第二位 3-9，共 11 位
 MOBILE_REGEX = r'^1[3-9]\d{9}$'
@@ -318,3 +318,134 @@ class LessonRecordSerializer(serializers.Serializer):
         if not obj.session:
             return ''
         return obj.session.get_weekday_display()
+
+
+# ============================================================
+# 课程展示（小程序「课程」页，匿名可读）
+# ============================================================
+
+
+class CourseChapterSerializer(serializers.ModelSerializer):
+    """课程大纲的一节
+
+    不输出 ``course``（外键）：前端从详情页进来，它必然知道自己看的是哪门课，
+    每节都带一遍课程 id 是纯粹的冗余。``order`` 也不输出 ——
+    数组顺序已经是答案，再给一个数字只会让前端犹豫「按哪个排」。
+    """
+
+    class Meta:
+        model = CourseChapter
+        fields = ['id', 'title', 'content']
+        read_only_fields = fields
+
+
+class CourseListSerializer(serializers.ModelSerializer):
+    """课程列表的一张卡
+
+    **这个序列化器刻意不带 ``intro`` 和大纲。**
+    列表一屏 6 张卡，每张都挂上几百字的介绍和十几节大纲，
+    响应体轻松上几十 KB，而这 99% 的字一个都不显示 ——
+    列表卡上只有课程名、一句简介、几个 chip。
+
+    标签全部在后端拼好（``age_label`` / ``duration_label`` / ``price_label``），
+    与 ``LearningPostSerializer`` 的 ``date`` 输出「10月18日」是同一个思路：
+    这是直接显示给人看的文案，前端再写一层 format 只会多一处要改的地方。
+
+    ``cover`` 用 ``SerializerMethodField`` 而不是让 ImageField 自动转绝对 URL：
+    图在开发库里有、生产库可能还没上传，``cover`` 为空时自动转 URL
+    会得到 ``None``；更麻烦的是当记录是「本机绝对路径」时不同环境拼出来的
+    域名不一样。这里统一走 ``request.build_absolute_uri``，
+    与 ``BannerSerializer`` / ``LearningPostSerializer`` 的行为保持一致。
+    """
+
+    cover = serializers.SerializerMethodField()
+    age_label = serializers.SerializerMethodField()
+    duration_label = serializers.SerializerMethodField()
+    price_label = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Course
+        fields = ['id', 'name', 'category', 'summary', 'cover',
+                  'age_label', 'lessons', 'duration_label', 'price_label',
+                  'status']
+        read_only_fields = fields
+
+    def get_cover(self, obj):
+        if not obj.cover:
+            # 空串而不是 None：前端 WXML 用 {{item.cover}} 判真假，
+            # null 和 '' 在模板里都为假，但返回 None 会让 JSON 里出现 null，
+            # 前端写 ``if (course.cover === '')`` 这种判断就会失效。
+            return ''
+        try:
+            return self.context['request'].build_absolute_uri(obj.cover.url)
+        except (KeyError, ValueError):
+            # 没有 request 上下文（单元测试直连序列化器）或文件已丢失
+            return ''
+
+    def get_age_label(self, obj):
+        """拼「6-9岁」/「6岁以上」/ 空串
+
+        三种情况分开处理，而不是简单 f'{min}-{max}'：
+        只填下限（``age_min=6, age_max=None``）在某些课程里是真实存在的
+        ——「8岁以上、上不封顶」的进阶课就是这种。硬拼会得到「8-None岁」。
+        """
+        lo, hi = obj.age_min, obj.age_max
+        if lo and hi:
+            return f'{lo}-{hi}岁'
+        if lo:
+            return f'{lo}岁以上'
+        if hi:
+            return f'{hi}岁以下'
+        return ''
+
+    def get_duration_label(self, obj):
+        """120 →「2小时」，90 →「1.5小时」，45 →「45分钟」
+
+        为什么不统一成分钟：家长问「一次上多久」时，脑子里的单位是小时。
+        「每次 120 分钟」要在心里做一次除法，「每次 2 小时」不用。
+        整小时之外的零头保留分钟，避免把 90 分钟说成「1.5 小时」这种
+        还要再算一次的说法。
+        """
+        m = obj.duration_min
+        if not m:
+            return ''
+        if m < 60:
+            return f'{m}分钟'
+        if m % 60 == 0:
+            return f'{m // 60}小时'
+        return f'{m // 60}小时{m % 60}分钟'
+
+    def get_price_label(self, obj):
+        """价格留空就返回空串，前端整块不渲染
+
+        按产品口径「价格可选、默认不显示」。这里不做「面议」之类的兜底文案：
+        运营没填就是不希望展示价格，前端替他写一句「面议」等于替他做了决定。
+        真要写「面议」，运营把 ``price`` 空着、在 ``summary`` 里说就行。
+        """
+        if obj.price is None:
+            return ''
+        # Decimal('1980.00') → '1980'；有零头才保留两位
+        value = obj.price
+        if value == value.to_integral_value():
+            return f'¥{int(value)}'
+        return f'¥{value:.2f}'
+
+
+class CourseDetailSerializer(CourseListSerializer):
+    """课程详情：列表字段 + 介绍 + 大纲
+
+    继承列表序列化器而不是重写一遍：两个接口的卡片头字段必须一致，
+    否则从列表点进详情时，课程名或价格的显示格式会变一下 ——
+    这种不一致用户说不清哪里怪，但会明显感到「点了以后像换了个东西」。
+    """
+
+    chapters = CourseChapterSerializer(many=True, read_only=True)
+    status_label = serializers.CharField(source='get_status_display',
+                                         read_only=True)
+
+    class Meta(CourseListSerializer.Meta):
+        fields = CourseListSerializer.Meta.fields + [
+            'intro', 'age_min', 'age_max', 'duration_min', 'chapters',
+            'status_label',
+        ]
+        read_only_fields = fields

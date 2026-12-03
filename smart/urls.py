@@ -2,7 +2,7 @@ from django.urls import path
 from rest_framework.routers import SimpleRouter
 
 from . import views
-from .views import BannerView, LearningPostView, NoticeView
+from .views import BannerView, CourseView, LearningPostView, NoticeView
 
 urlpatterns = [
     # 登录（双入口）
@@ -32,5 +32,7 @@ router = SimpleRouter()
 router.register('banner', BannerView, 'banner')
 router.register('notice', NoticeView, 'notice')
 router.register('learning', LearningPostView, 'learning')
+# 课程展示：匿名可读。列表只出「已上架」，详情放行「已下架」（旧链接仍可打开）
+router.register('courses', CourseView, 'courses')
 
 urlpatterns += router.urls
